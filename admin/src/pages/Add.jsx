@@ -18,6 +18,7 @@ const Add = ({ token }) => {
   const [subCategory, setSubCategory] = useState("Topwear");
   const [bestseller, setBestseller] = useState(false);
   const [sizes, setSizes] = useState([]);
+  const [stock, setStock] = useState("0");
 
   const onSubmitHandler = async (e) => {
     try {
@@ -30,6 +31,7 @@ const Add = ({ token }) => {
       formData.append("subCategory", subCategory);
       formData.append("bestseller", bestseller);
       formData.append("sizes", JSON.stringify(sizes));
+      formData.append("stock", stock);
 
       image1 && formData.append("image1", image1);
       image2 && formData.append("image2", image2);
@@ -51,6 +53,7 @@ const Add = ({ token }) => {
         setImage3(false);
         setImage4(false);
         setPrice("");
+        setStock("0");
       } else {
         toast.error(response.data.message);
       }
@@ -178,6 +181,18 @@ const Add = ({ token }) => {
             placeholder="25"
             onChange={(e) => setPrice(e.target.value)}
             value={price}
+            required
+          />
+        </div>
+        <div>
+          <p className="mb-2">Stock</p>
+          <input
+            className="w-full px-3 py-2 sm:w-[120px]"
+            type="Number"
+            min="0"
+            placeholder="0"
+            onChange={(e) => setStock(e.target.value)}
+            value={stock}
             required
           />
         </div>

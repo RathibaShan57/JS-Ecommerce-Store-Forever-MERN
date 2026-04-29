@@ -50,18 +50,19 @@ const List = ({ token }) => {
       <p className="mb-2">All Products List</p>
       <div className="flex flex-col gap-2">
         {/* List Table Title */}
-        <div className="hidden md:grid grid-cols-[1fr_3fr_1fr_1fr_1fr] items-center py-1 px-2 border bg-gray-100 text-sm">
+        <div className="hidden md:grid grid-cols-[1fr_3fr_1fr_1fr_1fr_1fr] items-center py-1 px-2 border bg-gray-100 text-sm">
           <b>Image</b>
           <b>Name</b>
           <b>Category</b>
           <b>Price</b>
+          <b>Stock</b>
           <b className="text-center">Action</b>
         </div>
         {/* Product List */}
         {list.map((item, index) => (
           <div
             key={index}
-            className="grid grid-cols-[1fr_3fr_1fr] md:grid-cols-[1fr_3fr_1fr_1fr_1fr] items-center gap-2 py-1 px-2 border text-sm"
+            className="grid grid-cols-[1fr_3fr_1fr] md:grid-cols-[1fr_3fr_1fr_1fr_1fr_1fr] items-center gap-2 py-1 px-2 border text-sm"
           >
             <img className="w-12" src={item.image[0]} alt="product-image" />
             <p>{item.name}</p>
@@ -69,6 +70,9 @@ const List = ({ token }) => {
             <p>
               {currency}
               {item.price}
+            </p>
+            <p className={item.stock === 0 ? "text-red-500" : "text-green-600"}>
+              {item.stock === 0 ? "Out of Stock" : item.stock}
             </p>
             <p
               onClick={() => removeProduct(item._id)}
