@@ -87,19 +87,42 @@ const ShopContextProvider = ({ children }) => {
   };
 
   const updateQuantity = async (itemId, size, quantity) => {
+    // If quantity is greater than 0, check stock first
+    if (quantity > 0) {
+      const product = products.find((p) => p._id === itemId);
+      if (!product) {
+        return toast.error("Product not found");
+      }
+
+      // Check if new quantity exceeds stock
+      if (quantity > product.stock) {
+        return toast.error(
+          `Cannot set quantity to ${quantity}. Only ${product.stock} items in stock.`
+        );
+      }
+    }
+
     let cartData = structuredClone(cartItems);
     cartData[itemId][size] = quantity;
     setCartItems(cartData);
 
     if (token) {
       try {
-        await axios.post(
+        const response = await axios.post(
           backendUrl + "/api/cart/update",
           { itemId, size, quantity },
           { headers: { token } }
         );
+
+        if (!response.data.success) {
+          // If backend returns error, revert the local state
+          getUserCart(token);
+          toast.error(response.data.message);
+        }
       } catch (error) {
         console.log(error);
+        // Revert local state on error
+        getUserCart(token);
         toast.error(error.message);
       }
     }
