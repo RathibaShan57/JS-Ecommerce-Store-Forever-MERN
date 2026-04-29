@@ -23,6 +23,25 @@ const ShopContextProvider = ({ children }) => {
       return toast.error("Select Size");
     }
 
+    // Get product information to check stock
+    const product = products.find((p) => p._id === itemId);
+    if (!product) {
+      return toast.error("Product not found");
+    }
+
+    // Calculate current quantity in cart for this item and size
+    let currentQuantity = 0;
+    if (cartItems[itemId] && cartItems[itemId][size]) {
+      currentQuantity = cartItems[itemId][size];
+    }
+
+    // Check if adding one more would exceed stock
+    if (currentQuantity + 1 > product.stock) {
+      return toast.error(
+        `Cannot add more. Only ${product.stock} items in stock.`
+      );
+    }
+
     let cartData = structuredClone(cartItems);
 
     if (cartData[itemId]) {

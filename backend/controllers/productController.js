@@ -12,7 +12,17 @@ const addProduct = async (req, res) => {
       subCategory,
       bestseller,
       sizes,
+      stock,
     } = req.body;
+
+    // Validate stock is a non-negative integer
+    const stockNum = Number(stock);
+    if (isNaN(stockNum) || stockNum < 0 || !Number.isInteger(stockNum)) {
+      return res.json({
+        success: false,
+        message: "Stock must be a non-negative integer",
+      });
+    }
 
     const image1 = req.files.image1 && req.files.image1[0];
     const image2 = req.files.image2 && req.files.image2[0];
@@ -42,6 +52,7 @@ const addProduct = async (req, res) => {
       sizes: JSON.parse(sizes.replace(/'/g, '"')),
       image: imagesUrl,
       date: Date.now(),
+      stock: stockNum,
     };
 
     const product = new productModel(productData);
