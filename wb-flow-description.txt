@@ -1,0 +1,339 @@
+================================================================================
+  WHITEBOX (WB) FLOW — WORKFLOW DESCRIPTION
+  For QA Team Reference
+================================================================================
+
+--------------------------------------------------------------------------------
+OVERVIEW
+--------------------------------------------------------------------------------
+The Whitebox flow is the automated code quality analysis pipeline. When a
+developer pushes code or opens a PR, the platform automatically:
+  1. Connects to the source code repository (GitHub / GitLab / Bitbucket)
+  2. Mirrors the code locally
+  3. Creates a Run (analysis job)
+  4. Runs multiple quality tools (tests, lint, coverage, security scan, etc.)
+  5. Collects evidence from all tools
+  6. Calculates a quality score (0–100)
+  7. Stores results for the dashboard
+
+================================================================================
+STAGE 1 — SCM CONNECTION (One-time setup per tenant)
+================================================================================
+
+WHAT HAPPENS:
+  - A tenant (organisation) connects their GitHub/GitLab/Bitbucket account
+    to the platform using an API token, PAT, or OAuth2.
+  - The platform stores the encrypted credentials in scm_connections.
+  - The platform scans the connected account and discovers all available
+    repositories → stored in discovered_repositories.
+
+KEY TABLES:
+  scm_connections
+    - Holds the encrypted access token and provider info
+    - status: pending → active (or revoked / expired / error)
+
+  discovered_repositories
+    - List of repos found in the connected account
+    - Includes clone URL, default branch, privacy status
+
+TRIGGER FOR NEXT STAGE:
+  - Tenant selects repos they want to import/monitor
+
+================================================================================
+STAGE 2 — REPOSITORY IMPORT (One-time per repo)
+================================================================================
+
+WHAT HAPPENS:
+  - Tenant selects repositories to import into the platform.
+  - An import job (repo_import_runs) is created.
+  - Each selected repo becomes a repo_import_items entry.
+  - On success:
+      * A project is created (or linked) → projects
+      * The repository is registered → repositories
+      * Its branches are tracked → branches
+      * A GitHub webhook is registered → repo_webhook_configs
+      * Trigger rules are configured → repository_trigger_configs
+        (e.g. "run on push to main", "run on PR open")
+
+KEY TABLES:
+  repo_import_runs      - The overall import job (one per import request)
+  repo_import_items     - One row per selected repo in that import job
+  projects              - Top-level logical grouping for repos
+  repositories          - The actual registered repo (linked to project + SCM)
+  branches              - Branches being tracked for this repo
+  repo_webhook_configs  - Webhook registered on GitHub/GitLab side
+  repository_trigger_configs - Rules defining WHEN to trigger a run
+
+TRIGGER FOR NEXT STAGE:
+  - A webhook event arrives (push / PR / comment) OR a manual trigger
+
+================================================================================
+STAGE 3 — REPO MIRROR & CACHE (Before every Run)
+================================================================================
+
+WHAT HAPPENS:
+  - Before analysis starts, the platform needs a local copy of the code.
+  - A mirror sync is performed → repo_mirror_sync_runs
+  - The repo is cloned/bundled and stored → repo_mirrors
+  - Per-commit workspace cache is maintained → commit_caches
+    (so if the same commit is analysed again, it uses the cached workspace)
+
+KEY TABLES:
+  repo_mirrors          - Local clone/bundle stored on platform (S3 or disk)
+  repo_mirror_sync_runs - Each mirror refresh job (mirror_sync or mirror_warmup)
+  commit_caches         - Per-commit cached workspace for fast re-use
+
+WHY THIS EXISTS:
+  - Avoids repeatedly cloning large repos from GitHub on every run
+  - Speeds up analysis significantly for large codebases
+  - Supports parallelism (multiple runs can read from the same mirror)
+
+TRIGGER FOR NEXT STAGE:
+  - Mirror is ready / fresh → Run is admitted and workspace prepared
+
+================================================================================
+STAGE 4 — RUN ADMISSION & QUEUING
+================================================================================
+
+WHAT HAPPENS:
+  - A new Run is created (runs table) when a trigger fires.
+  - Each repository branch has a "lane" — only ONE run can be active per lane.
+  - If a run is already active on that branch, the new run is queued.
+  - The supervisor (run_supervisor_state) manages this per-branch.
+
+  Admission logic:
+    IF lane is free   → run is admitted immediately (lane_admissions)
+    IF lane is busy   → run is placed in the queue (lane_queue)
+                        and waits for the active run to finish
+    IF a newer commit → old queued run may be replaced/cancelled
+
+  - When admitted, the run acquires a workspace lease (workspace_leases)
+  - Every admission/replacement/cancellation decision is logged
+    (supervisor_decisions) for full auditability
+
+KEY TABLES:
+  runs                 - Core run record (one per analysis job)
+  lane_admissions      - Which run is currently active on each lane
+  lane_queue           - Runs waiting to be admitted
+  workspace_leases     - Run holds a workspace while executing
+  run_supervisor_state - Per-branch state: active run, queued run
+  supervisor_decisions - Audit log of every supervisor decision
+
+RUN STATUS FLOW:
+  pending → queued → admitted → repo_syncing → detecting → planning
+         → executing → scoring → finalizing → completed / failed / cancelled
+
+TRIGGER FOR NEXT STAGE:
+  - Run is admitted and transitions to the "planning" phase
+
+================================================================================
+STAGE 5 — EXECUTION PLAN & TASKS
+================================================================================
+
+WHAT HAPPENS:
+  Planning phase:
+    - The platform analyses the repo (language, frameworks, config files)
+    - Decides which tools to run (e.g. Jest for JS tests, ESLint for linting,
+      Semgrep for security, SonarQube for code quality, etc.)
+    - Creates an execution_plan with a frozen list of tools → execution_plans
+
+  Executing phase:
+    - Each tool in the plan becomes a task (tasks table)
+    - Tasks are dispatched to workers (queued via message broker)
+    - Each task runs independently (parallel where possible)
+    - Workers execute the tool, collect output, and report back
+
+KEY TABLES:
+  execution_plans  - Frozen spec of all tools decided for this run
+  tasks            - One row per tool execution
+                     Fields: tool_name, tool_version, language, status,
+                             attempt, retry_count, worker_id
+
+TASK STATUS FLOW:
+  pending → scheduled → running → completed
+                              └→ failed → retrying → completed / retry_exhausted
+                              └→ skipped (if tool not applicable)
+                              └→ cancelled
+
+EXAMPLES OF TOOL NAMES:
+  jest, pytest, mocha, go-test       → unit/integration tests
+  eslint, pylint, rubocop            → linting / code style
+  semgrep, bandit, gosec             → security scanning
+  istanbul, coverage.py, jacoco      → code coverage
+  sonar, codeclimate                 → code quality metrics
+  npm-audit, safety, trivy           → dependency vulnerability scan
+  stryker, mutmut                    → mutation testing
+
+TRIGGER FOR NEXT STAGE:
+  - All tasks complete (or exhaust retries) → run moves to "scoring" phase
+
+================================================================================
+STAGE 6 — EVIDENCE COLLECTION
+================================================================================
+
+WHAT HAPPENS:
+  - As each task completes, its output is normalised into structured findings
+    stored in normalized_evidence.
+  - Raw output files (SARIF reports, XML coverage files, HTML reports, logs)
+    are uploaded to object storage and tracked in artifact_manifest.
+
+KEY TABLES:
+  normalized_evidence
+    - Structured finding per tool
+    - evidence_type:
+        metric    → a numeric measurement (e.g. line coverage = 78%)
+        violation → a rule broken (e.g. SQL injection risk in file X)
+        coverage  → test coverage data per file/function
+        mutation  → mutation testing result (killed / survived)
+        dependency → vulnerable dependency found
+    - severity: info | minor | major | critical | blocker
+    - scope: file, function, class, module, repo-level
+    - is_required: whether this evidence is mandatory for scoring
+
+  artifact_manifest
+    - Pointer to a stored file in S3 / object storage
+    - artifact_type: report | log | coverage_xml | sarif | html
+    - Includes checksum, size, content_type
+
+================================================================================
+STAGE 7 — SCORING
+================================================================================
+
+WHAT HAPPENS:
+  - Once all evidence is collected, the scoring engine runs.
+  - It reads all normalized_evidence for the run.
+  - Calculates an overall score (0–100) and dimension-level scores
+    (e.g. test coverage: 65, security: 90, code quality: 72).
+  - Score is stored in scores table.
+
+KEY TABLES:
+  scores
+    - overall_score: 0–100 (constrained)
+    - dimension_scores: JSON breakdown (coverage, security, quality, etc.)
+    - score_version: which scoring algorithm version was used
+    - idempotency_key: prevents duplicate scoring
+
+SCORING FACTORS (typical):
+  - Test pass rate
+  - Code coverage %
+  - Critical/blocker violation count
+  - Mutation score
+  - Dependency vulnerability severity
+  - Code quality metrics (complexity, duplication, etc.)
+
+================================================================================
+STAGE 8 — PROJECTIONS (Read-side / Dashboard)
+================================================================================
+
+WHAT HAPPENS:
+  - After scoring, the platform updates read-optimised projection tables.
+  - These are denormalised summaries designed for fast dashboard queries.
+  - They are updated whenever a run completes/fails.
+
+KEY TABLES:
+  run_summary_projections
+    - One row per run — used for the "runs list" dashboard view
+    - Fields: status, trigger_type, overall_score, duration_seconds,
+              total_tasks, completed_tasks, failed_tasks
+
+  scorecard_projections
+    - Scorecard view per run — dimension breakdown + issue counts
+    - Fields: overall_score, dimension_scores, tool_count, evidence_count,
+              critical_count, blocker_count
+
+  tool_result_projections
+    - One row per tool per run — used for per-tool result panels
+    - Fields: tool_name, status, finding_count, critical_count, duration_seconds
+
+================================================================================
+END-TO-END FLOW SUMMARY
+================================================================================
+
+  [Developer pushes code / opens PR]
+           │
+           ▼
+  [Webhook received] ──────────────────────────────────────────┐
+           │                                                    │
+           ▼                                                    │
+  [Run created] ──→ [Lane check]                               │
+                          │                                     │
+                    FREE ─┤─ BUSY                               │
+                          │     └─→ [Queued in lane_queue]      │
+                          │               │                     │
+                          │         [Previous run ends]         │
+                          │               │                     │
+                          ▼               ▼                     │
+                    [Run ADMITTED]                              │
+                          │                                     │
+                          ▼                                     │
+                    [Repo Mirror synced / warmed up]            │
+                          │                                     │
+                          ▼                                     │
+                    [Execution Plan created]                    │
+                    (tools decided for this repo/language)      │
+                          │                                     │
+                          ▼                                     │
+                    [Tasks dispatched to workers]               │
+                    jest / eslint / semgrep / coverage / ...    │
+                          │                                     │
+                          ▼                                     │
+                    [Evidence collected per task]               │
+                    (violations, metrics, coverage data)        │
+                          │                                     │
+                          ▼                                     │
+                    [Artifacts stored to S3]                    │
+                    (SARIF, XML, HTML reports)                  │
+                          │                                     │
+                          ▼                                     │
+                    [Score calculated → 0-100]                  │
+                          │                                     │
+                          ▼                                     │
+                    [Projections updated]                       │
+                    (dashboard, scorecard, tool results)        │
+                          │                                     │
+                          ▼                                     │
+                    [Run COMPLETED] ◄────────────────────────────┘
+                          │
+                          ▼
+                    [QA / Dev sees results on Dashboard]
+
+================================================================================
+KEY CONCEPTS FOR QA TEAM
+================================================================================
+
+LANE:
+  A lane = one branch of one repository. The platform ensures only one
+  run is active per lane at a time to avoid resource conflicts and
+  result ambiguity.
+
+SUPERSEDE / REPLACE:
+  If a new push comes in while a run is already queued for the same branch,
+  the old queued run is cancelled and the new one takes its place.
+  This keeps the results fresh and avoids wasted computation.
+
+IDEMPOTENCY:
+  Every run and task has an idempotency key. If the same event triggers
+  twice (e.g. webhook delivered twice), the platform detects the duplicate
+  and skips the second run.
+
+RETRY:
+  Tasks that fail are automatically retried (up to max_attempts).
+  If a task exhausts all retries, it moves to "failed" status.
+  The run can still complete as "partial" if some tasks succeed.
+
+RUN STATUSES:
+  pending    → just created, not yet admitted
+  running    → actively executing tasks
+  completed  → all tasks done, score calculated
+  partial    → some tasks failed but run still finished
+  failed     → run itself failed (not just tasks)
+  cancelled  → replaced by a newer run or manually cancelled
+
+EVIDENCE SEVERITY:
+  info     → informational, no action needed
+  minor    → low impact finding
+  major    → should be addressed
+  critical → high priority, affects score significantly
+  blocker  → blocks passing (e.g. security vulnerability)
+
+================================================================================
